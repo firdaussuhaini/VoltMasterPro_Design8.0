@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VOLTMASTER PRO v1.6.4</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<style>
+:root { --bg:#020617; --card:#111827; --accent:#22c55e; --text:#94a3b8; --border:#334155; --pro:#f59e0b; }
+body{margin:0;font-family: Arial, sans-serif;background:var(--bg);color:white;padding:10px;}
+.card{background:var(--card);padding:15px;border-radius:12px;margin-top:10px;border:1px solid var(--border);}
+.grid{display:grid;grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));gap:10px;}
+input,select{width:100%;padding:8px;background:#0f172a;color:white;border:1px solid var(--border);border-radius:4px;box-sizing:border-box;}
+button{width:100%;padding:15px;margin-top:15px;background:var(--accent);border:none;font-weight:bold;cursor:pointer;border-radius:4px;}
+.result{white-space:pre-wrap;margin-top:20px;background:#000;padding:20px;display:none;border-radius:8px;font-family:monospace;font-size:0.85rem;border:1px solid var(--accent);line-height:1.4;overflow-x:auto;}
+label{font-size:0.7rem;color:var(--text);display:block;margin-bottom:3px;}
+</style>
+</head>
+<body>
+
+<div class="card">
+    <h2 style="color:var(--pro);margin:0">VOLTMASTER PRO <span style="font-size:0.7rem;color:white">v1.6.4</span></h2>
+    <div class="grid" style="margin-top:10px">
+        <div><label>Prepared By</label><input id="prepBy" value="Firdaus"></div>
+        <div><label>Project Ref</label><input id="projRef" placeholder="PROJ/2026/01"></div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="grid">
+        <div><label>System</label><select id="phaseType"><option value="1">1-Phase</option><option value="3">3-Phase</option></select></div>
+        <div><label>Wiring</label><select id="wireStyle"><option value="conduit">Conduit</option><option value="trunking">Trunking</option></select></div>
+        <div><label>Length (m)</label><input id="cLen" value="30" type="number"></div>
+        <div><label>PF</label><input id="pPF" value="0.85" type="number" step="0.05"></div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="grid">
+        <div><label>Light Qty</label><input id="qL" value="10" type="number"></div>
+        <div><label>Fan Qty</label><input id="qF" value="5" type="number"></div>
+        <div><label>Socket Qty</label><input id="qS" value="12" type="number"></div>
+        <div><label>AC 1.0HP Qty</label><input id="qty1" value="1" type="number"></div>
+        <div><label>Water Heater Qty</label><input id="qWH" value="1" type="number"></div>
+    </div>
+    <button onclick="calc()">GENERATE FULL REPORT</button>
+</div>
+
+<div id="out" class="result"></div>
+<button id="pdfBtn" style="background:#334155;color:white;display:none;margin-top:10px;" onclick="exportMultiPagePDF()">EXPORT MULTI-PAGE PDF</button>
+
+<script>
+const breakers = [32, 40, 63, 80, 100, 125];
+const mvAM = { "1.5": 29, "2.5": 18, "4.0": 11, "6.0": 7.3, "10.0": 4.4, "16.0": 2.8, "25.0": 1.8, "35.0": 1.35 };
+
+function calc() {
+    try {
+        const getV = (id) => { const el = document.getElementById(id); return el ? (isNaN(parseFloat(el.value)) ? el.value : parseFloat(el.value)) : 0; };
+        const phase = getV('phaseType'), wStyle = document.getElementById('wireStyle').value, len = getV('cLen'), pf = getV('pPF');
+
+        // --- LOGIK ASAL (Kekal 100%) ---
+        const loadL = getV('qL') * 15, loadF = getV('qF') * 75, loadS = getV('qS') * 250, loadWH = getV('qWH') * 3000;
+        const acTotalW = getV('qty1') * 746;
+
+        const TCL = loadL + loadF + loadS + loadWH + acTotalW;
+        const MD = (loadL + loadF) * 0.66 + loadS + loadWH + acTotalW;
+        const Ib = (phase == "1") ? MD / (230 * pf) : MD / (1.732 * 400 * pf);
+        
+        let mainS = breakers.find(b => b >= (Ib * 1.25)) || 63;
+        const mainCab = (mainS <= 32) ? 6 : (mainS <= 40) ? 10 : (mainS <= 63) ? 16 : 25;
+
+        const mv = mvAM[mainCab.toFixed(1)] || 2.8;
+        const vDropPctMain = ((mv * Ib * len * (phase == "1" ? 1 : 1.732)) / (phase == "1" ? 230 : 400)) * 100 / 1000;
+
+        const zs = 1.0 + ((mv * len) / 1000);
+        const psc = (phase == "1" ? 230 : 230) / zs / 1000;
+
+        // --- MCB WAYS (Dinamik) ---
+        const cL = Math.ceil(getV('qL')/10), cF = Math.ceil(getV('qF')/10), cS = Math.ceil(getV('qS')/12);
+        const totalWaysUsed = cL + cF + cS + getV('qty1') + getV('qWH');
+        const wLabel = (wStyle === "trunking") ? "Trunking" : "Conduit";
+
+        let circuitLines = "";
+        const genR = (qty, label, rating, pts, mcb, cable, cVal, size, rcd = "100mA") => {
+            if (qty <= 0) return "";
+            const circuits = Math.ceil(qty / pts);
+            const loadCct = (label.includes('AC') ? rating * 746 : (label.includes('SOCKET') ? 250 : rating));
+            const vd = ((mvAM[cVal.toFixed(1)]||18) * (loadCct/230) * len) / 1000;
+            return `${label}\n   - Rating: ${rating}${label.includes('AC')?'HP':'W'}/unit | Qty: ${qty}\n   - MCB: ${mcb} (6kA) | Cable: ${cable} | RCD: ${rcd} | Circuits: ${circuits}\n   - Rec. ${wLabel}: ${size}\n   - Circuit VD: ${vd.toFixed(2)}V\n\n`;
+        };
+
+        circuitLines += genR(getV('qL'), "A. LIGHTING", 15, 10, "6A", "1.5mm²", 1.5, "20mm");
+        circuitLines += genR(getV('qF'), "B. CEILING FANS", 75, 10, "10A", "1.5mm²", 1.5, "20mm");
+        circuitLines += genR(getV('qS'), "E. SOCKET OUTLETS", 250, 12, "32A", "2.5mm²", 2.5, "20mm", "30mA");
+        if(getV('qty1') > 0) circuitLines += genR(getV('qty1'), "F. AIR-CONDITIONING", 1.0, 1, "16A", "2.5mm²", 2.5, "20mm");
+        if(getV('qWH') > 0) circuitLines += genR(getV('qWH'), "G. WATER HEATER", 3000, 1, "20A", "4.0mm²", 4.0, "25mm", "10mA");
+
+        const report = `============================================================
+              TECHNICAL COMPLIANCE REPORT (V1.6.4)
+============================================================
+PREPARED BY: ${getV('prepBy')}
+DATE      : ${new Date().toLocaleDateString('en-GB')}
+SYSTEM    : ${phase}-PHASE | PF: ${pf} | WIRING: ${wStyle.toUpperCase()}
+------------------------------------------------------------
+[1. INDIVIDUAL CIRCUIT DETAILS]
+------------------------------------------------------------
+${circuitLines}
+[2. DB & PROTECTION]
+------------------------------------------------------------
+Main Switch    : ${mainS}A (${phase == 1 ? "DP" : "TPN"}) (10kA)
+Incoming Cable : ${mainCab}mm² (Cu/PVC/PVC)
+Earth Cable    : ${mainCab}mm² (Cu/PVC) - As per MS 1979
+Main RCD       : ${mainS}A / 100mA (Type A/S)
+Recommended DB : ${Math.ceil(totalWaysUsed * 1.25)} Way DB (Metal/PVC)
+Total MCB Ways : ${totalWaysUsed} + 25% Spare
+
+[3. DESIGN SUMMARY]
+------------------------------------------------------------
+TCL: ${(TCL/1000).toFixed(2)} kW | MD: ${(MD/1000).toFixed(2)} kW
+Main VD: ${vDropPctMain.toFixed(2)}% | Status: ${vDropPctMain <= 4 ? 'PASSED' : 'FAILED'}
+
+[4. EARTHING & FAULT ANALYSIS]
+------------------------------------------------------------
+Zs Value: ${zs.toFixed(3)} Ohm | PSC: ${psc.toFixed(3)} kA
+------------------------------------------------------------
+Laporan ini dijana mengikut standard MS 1979 & ST.
+============================================================`;
+
+        document.getElementById('out').innerText = report;
+        document.getElementById('out').style.display = "block";
+        document.getElementById('pdfBtn').style.display = "block";
+    } catch (e) { alert("Error: " + e.message); }
+}
+
+async function exportMultiPagePDF() {
+    const { jsPDF } = window.jspdf;
+    let doc = new jsPDF('p', 'mm', 'a4');
+    const reportText = document.getElementById('out').innerText;
+    const lines = doc.splitTextToSize(reportText, 180);
+    const pageHeight = 280; 
+    let y = 20;
+    let pageNum = 1;
+
+    const header = (n) => {
+        doc.setFont("courier", "bold");
+        doc.setFontSize(10);
+        doc.text(`VOLTMASTER PRO - Page ${n}`, 15, 12);
+        doc.line(15, 14, 195, 14);
+        doc.setFont("courier", "normal");
+        doc.setFontSize(9);
+    };
+
+    header(pageNum);
+    lines.forEach((line) => {
+        if (y > pageHeight) {
+            doc.addPage();
+            y = 20;
+            pageNum++;
+            header(pageNum);
+        }
+        doc.text(line, 15, y);
+        y += 5;
+    });
+
+    const ref = document.getElementById('projRef').value || "Report";
+    doc.save(`${ref}.pdf`);
+}
+</script>
+</body>
+</html>
